@@ -11,9 +11,9 @@ def env_bool(name, default=False):
     return os.getenv(name, str(default)).strip().lower() in {"1", "true", "yes", "on"}
 
 
-SECRET_KEY = os.getenv("DJANGO_SECRET_KEY", "django-insecure-local-development-only-change-this")
+SECRET_KEY = os.getenv("DJANGO_SECRET_KEY", "django-insecure-local-development-only-change-this").strip()
 DEBUG = env_bool("DJANGO_DEBUG", True)
-if not DEBUG and SECRET_KEY.startswith("django-insecure-"):
+if not DEBUG and (not SECRET_KEY or SECRET_KEY.startswith("django-insecure-") or SECRET_KEY == "replace-with-a-long-random-secret"):
     raise RuntimeError("Set DJANGO_SECRET_KEY to a private random value when DEBUG is off.")
 ALLOWED_HOSTS = [host.strip() for host in os.getenv("DJANGO_ALLOWED_HOSTS", "localhost,127.0.0.1").split(",") if host.strip()]
 
@@ -81,7 +81,7 @@ AUTH_PASSWORD_VALIDATORS = [
     {"NAME": "django.contrib.auth.password_validation.NumericPasswordValidator"},
 ]
 LANGUAGE_CODE = "en-us"
-TIME_ZONE = os.getenv("TIME_ZONE", "Asia/Dhaka")
+TIME_ZONE = os.getenv("TIME_ZONE", "").strip() or "Asia/Dhaka"
 USE_I18N = True
 USE_TZ = True
 STATIC_URL = "static/"

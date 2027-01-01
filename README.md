@@ -46,6 +46,12 @@ python manage.py runserver
 
 Open `http://127.0.0.1:8000/` for the public page, `/owner/` for the owner workspace, and `/django-admin/` for Django admin. Sign in with the Django staff/superuser account created above. You can also leave `MYSQL_DATABASE` unset to use SQLite for a quick local preview.
 
+Run the standalone unit tests for pure scheduling and validation helpers with:
+
+```powershell
+python -m unittest discover -s tests -v
+```
+
 Before accepting bookings, update the turf name, contact information, address, fields, operating hours, and rates in the workspace. Configure payment instructions and verify any transfer references manually.
 
 ## Deployment
