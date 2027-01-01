@@ -1,12 +1,13 @@
 import secrets
 import string
 from datetime import date, datetime, time, timedelta
-from decimal import Decimal, ROUND_HALF_UP
 
 from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.db import models
 from django.utils import timezone
+
+from .schedule import booking_for_slot, compute_slot_rate, select_contiguous_slots
 
 
 def generate_qr_token():
@@ -359,30 +360,17 @@ def operating_windows(profile, play_date):
     return windows
 
 
-def _rate_for(profile, play_date, start, end, field_obj):
-    cursor = start
-    total = Decimal("0")
-    segments = []
-    while cursor < end:
-        segment_end = min(end, cursor + timedelta(minutes=15))
-        base_rate = profile.rate_for(cursor.date())
-        rules = PricingRule.objects.filter(is_active=True).filter(models.Q(field__isnull=True) | models.Q(field=field_obj))
-        rate, label = base_rate, "Weekend" if cursor.date().weekday() in (profile.weekend_days or [4, 5]) else "Weekday"
-        for rule in rules:
-            applies = (
-                (rule.kind == PricingRule.Kind.SPECIAL_DATE and rule.play_date == cursor.date())
-                or (rule.kind == PricingRule.Kind.SPECIFIC_DAYS and cursor.date().weekday() in rule.weekdays)
-                or (rule.kind == PricingRule.Kind.WEEKEND and cursor.date().weekday() in (profile.weekend_days or [4, 5]))
-                or (rule.kind == PricingRule.Kind.WEEKDAY and cursor.date().weekday() not in (profile.weekend_days or [4, 5]))
-            )
-            if applies and (rule.starts_at is None or rule.starts_at <= cursor.time()) and (rule.ends_at is None or rule.ends_at > cursor.time()):
-                rate, label = rule.hourly_rate, rule.label
-                break
-        minutes = Decimal(str((segment_end - cursor).total_seconds())) / Decimal("60")
-        total += Decimal(rate) * minutes / Decimal("60")
-        segments.append({"start": cursor.isoformat(), "end": segment_end.isoformat(), "rate": rate, "label": label})
-        cursor = segment_end
-    return int(total.quantize(Decimal("1"), rounding=ROUND_HALF_UP)), segments
+def _rate_for(profile, play_date, start, end, field_obj, rules=None):
+    if rules is None:
+        rules = list(PricingRule.objects.filter(is_active=True).filter(models.Q(field__isnull=True) | models.Q(field=field_obj)))
+    return compute_slot_rate(
+        start,
+        end,
+        profile.weekday_rate,
+        profile.weekend_rate,
+        profile.weekend_days,
+        rules,
+    )
 
 
 def build_slots(profile, play_date, field_obj=None, exclude_booking=None):
@@ -402,6 +390,7 @@ def build_slots(profile, play_date, field_obj=None, exclude_booking=None):
     if exclude_booking:
         bookings = bookings.exclude(pk=exclude_booking.pk)
     blocks = BlockedSlot.objects.filter(play_date__gte=lower_date, play_date__lte=play_date).filter(models.Q(field__isnull=True) | models.Q(field=field_obj))
+    pricing_rules = list(PricingRule.objects.filter(is_active=True).filter(models.Q(field__isnull=True) | models.Q(field=field_obj)))
     now = timezone.localtime().replace(tzinfo=None)
     slots = []
     for opening, closing in windows:
@@ -411,15 +400,8 @@ def build_slots(profile, play_date, field_obj=None, exclude_booking=None):
         if cursor.date() in closures:
             cursor += duration
             continue
-        overlaps_booking = False
-        for booking in bookings:
-            if field_obj and booking.field_id and booking.field_id != field_obj.id:
-                continue
-            booked_start = datetime.combine(booking.play_date, booking.start_time)
-            booked_end = datetime.combine(booking.play_date + timedelta(days=booking.end_day_offset), booking.end_time)
-            if booked_start < end and booked_end > cursor:
-                overlaps_booking = True
-                break
+        matched_booking = booking_for_slot(bookings, field_obj.id if field_obj else None, cursor, end)
+        overlaps_booking = matched_booking is not None
         overlaps_block = False
         for block in blocks:
             if block.start_time is None:
@@ -432,7 +414,7 @@ def build_slots(profile, play_date, field_obj=None, exclude_booking=None):
                 overlaps_block = True
                 break
         is_past = end <= now
-        amount, price_snapshot = _rate_for(profile, play_date, cursor, end, field_obj)
+        amount, price_snapshot = _rate_for(profile, play_date, cursor, end, field_obj, rules=pricing_rules)
         slots.append({
             "start": cursor.time(), "end": end.time(), "date": cursor.date(),
             "start_at": cursor.strftime("%Y-%m-%dT%H:%M"), "end_at": end.strftime("%Y-%m-%dT%H:%M"),
@@ -440,7 +422,7 @@ def build_slots(profile, play_date, field_obj=None, exclude_booking=None):
             "end_day_offset": (end.date() - cursor.date()).days,
             "available": not (overlaps_booking or overlaps_block or is_past),
             "price": amount, "price_snapshot": price_snapshot,
-            "booking": next((b for b in bookings if datetime.combine(b.play_date, b.start_time) <= cursor < datetime.combine(b.play_date + timedelta(days=b.end_day_offset), b.end_time)), None),
+            "booking": matched_booking,
         })
         cursor += duration
     return sorted(slots, key=lambda slot: (slot["date"], slot["start"]))
@@ -448,24 +430,9 @@ def build_slots(profile, play_date, field_obj=None, exclude_booking=None):
 
 def validate_booking_slot(profile, play_date, start_time, slot_count=1, field_obj=None, exclude_booking=None):
     slots = build_slots(profile, play_date, field_obj, exclude_booking=exclude_booking)
-    first = next((i for i, slot in enumerate(slots) if slot["start"] == start_time), None)
-    if first is None or slot_count < 1:
-        raise ValidationError("Choose a valid start time and duration.")
-    selection = slots[first:first + slot_count]
-    if len(selection) != slot_count or any(not slot["available"] for slot in selection):
-        raise ValidationError("One or more selected slots are unavailable. Please choose another time.")
-    for previous, current in zip(selection, selection[1:]):
-        previous_end = datetime.combine(previous["date"] + timedelta(days=previous["end_day_offset"]), previous["end"])
-        current_start = datetime.combine(current["date"], current["start"])
-        if previous_end != current_start:
-            raise ValidationError("Choose a continuous run of open slots.")
-    if slot_count * (field_obj.slot_granularity_minutes if field_obj else profile.slot_minutes) < (field_obj.minimum_minutes if field_obj else 0):
-        raise ValidationError("This field has a longer minimum booking duration.")
-    total = sum(slot["price"] for slot in selection)
-    return {
-        "start": datetime.combine(play_date, selection[0]["start"]),
-        "end": datetime.combine(play_date + timedelta(days=selection[-1]["end_day_offset"]), selection[-1]["end"]),
-        "duration_minutes": slot_count * (field_obj.slot_granularity_minutes if field_obj else profile.slot_minutes),
-        "price": total,
-        "price_snapshot": [segment for slot in selection for segment in slot["price_snapshot"]],
-    }
+    slot_minutes = field_obj.slot_granularity_minutes if field_obj else profile.slot_minutes
+    minimum_minutes = field_obj.minimum_minutes if field_obj else 0
+    try:
+        return select_contiguous_slots(slots, play_date, start_time, slot_count, slot_minutes, minimum_minutes)
+    except ValueError as exc:
+        raise ValidationError(str(exc)) from exc

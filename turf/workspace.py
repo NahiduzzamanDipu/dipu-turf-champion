@@ -12,6 +12,7 @@ from django.contrib.auth.forms import PasswordChangeForm
 from django.contrib.auth.models import User
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.core.files.base import ContentFile
+from django.core.validators import validate_email
 from django.db import transaction
 from django.db.models import Case, Count, F, IntegerField, Q, Sum, When
 from django.http import HttpResponse
@@ -24,6 +25,7 @@ from .models import (
     GalleryPhoto, OperatingHours, PaymentRecord, PricingRule, SpecialClosure,
     TurfField, TurfProfile, WorkspaceMember, build_slots, validate_booking_slot,
 )
+from .utils import parse_bounded_int, parse_coordinate, parse_positive_int, safe_spreadsheet_cell, validate_http_url
 
 
 def workspace_required(permission=None):
@@ -137,7 +139,12 @@ def booking_action(request, reference):
         if request.workspace_member and not request.workspace_member.can_manage_payments:
             raise PermissionDenied
         if action == "verify_payment":
-            payment = get_object_or_404(PaymentRecord, booking=booking, pk=request.POST.get("payment_id"), is_verified=False)
+            try:
+                payment_id = parse_positive_int(request.POST.get("payment_id"), label="payment")
+            except ValueError:
+                messages.error(request, "Choose a valid pending payment.")
+                return redirect("owner_dashboard")
+            payment = get_object_or_404(PaymentRecord, booking=booking, pk=payment_id, is_verified=False)
             payment.is_verified = True
             payment.received_by = request.user
             payment.save(update_fields=["is_verified", "received_by"])
@@ -146,10 +153,10 @@ def booking_action(request, reference):
             messages.success(request, "Transaction marked verified.")
         else:
             try:
-                amount = int(request.POST.get("amount", "0"))
+                amount = parse_positive_int(request.POST.get("amount"), label="Amount")
                 kind = PaymentRecord.Kind.REFUND if action == "refund" else PaymentRecord.Kind.PAYMENT
                 paid = booking.paid_amount
-                if amount <= 0 or (kind == PaymentRecord.Kind.REFUND and amount > paid):
+                if kind == PaymentRecord.Kind.REFUND and amount > paid:
                     raise ValueError
                 payment = PaymentRecord.objects.create(
                     booking=booking, amount=amount, kind=kind,
@@ -167,8 +174,9 @@ def booking_action(request, reference):
         try:
             selected_start = datetime.fromisoformat(request.POST.get("start_at", ""))
             play_date, start_time = selected_start.date(), selected_start.time()
-            field_obj = TurfField.objects.get(pk=request.POST.get("field", booking.field_id), is_active=True)
-            count = int(request.POST.get("slot_count", "1"))
+            field_id = parse_positive_int(request.POST.get("field") or booking.field_id, label="field")
+            field_obj = TurfField.objects.get(pk=field_id, is_active=True)
+            count = parse_bounded_int(request.POST.get("slot_count"), default=1, min_value=1, max_value=16, label="Slot count")
             with transaction.atomic():
                 TurfField.objects.select_for_update().get(pk=field_obj.pk)
                 quote = validate_booking_slot(TurfProfile.current(), play_date, start_time, count, field_obj, exclude_booking=booking)
@@ -179,6 +187,7 @@ def booking_action(request, reference):
                 booking.duration_minutes = quote["duration_minutes"]
                 booking.total_amount, booking.price_snapshot = quote["price"], quote["price_snapshot"]
                 booking.save()
+                _sync_payment_status(booking)
             _audit(request, "booking_rescheduled", booking, f"{booking.reference} rescheduled to {play_date} {start_time}.")
             messages.success(request, "Booking rescheduled.")
         except (ValueError, ValidationError, TurfField.DoesNotExist) as exc:
@@ -209,32 +218,35 @@ def owner_manual_booking(request):
         try:
             selected_start = datetime.fromisoformat(request.POST.get("start_at", ""))
             play_date, start_time = selected_start.date(), selected_start.time()
-            field_obj = fields.get(pk=request.POST.get("field"))
-            count = int(request.POST.get("slot_count", "1"))
+            field_id = parse_positive_int(request.POST.get("field"), label="field")
+            field_obj = fields.get(pk=field_id)
+            count = parse_bounded_int(request.POST.get("slot_count"), default=1, min_value=1, max_value=16, label="Slot count")
+            players = parse_bounded_int(request.POST.get("players"), default=0, min_value=0, max_value=50, label="Player count")
+            payment_method = request.POST.get("payment_method", Booking.PaymentMethod.TURF)
+            if payment_method not in Booking.PaymentMethod.values:
+                raise ValidationError("Choose a valid payment method.")
             name, phone = request.POST.get("name", "").strip()[:100], request.POST.get("phone", "").strip()[:32]
             if not name or len(phone) < 7:
                 raise ValidationError("Enter the player's name and mobile number.")
             with transaction.atomic():
                 TurfField.objects.select_for_update().get(pk=field_obj.pk)
                 quote = validate_booking_slot(profile, play_date, start_time, count, field_obj)
-                payment_received = int(request.POST.get("payment_received", "0") or 0)
-                if payment_received < 0 or payment_received > quote["price"]:
-                    raise ValueError
+                payment_received = parse_bounded_int(request.POST.get("payment_received"), default=0, min_value=0, max_value=quote["price"], label="Payment received")
                 customer, _ = Customer.objects.get_or_create(phone=phone, defaults={"name": name})
                 booking = Booking.objects.create(
                     customer=customer, field=field_obj, play_date=play_date,
                     start_time=quote["start"].time(), end_time=quote["end"].time(),
                     end_day_offset=(quote["end"].date() - play_date).days,
                     duration_minutes=quote["duration_minutes"], team_name=request.POST.get("team_name", "").strip()[:120],
-                    players=int(request.POST.get("players", "0") or 0), total_amount=quote["price"],
+                    players=players, total_amount=quote["price"],
                     advance_amount=payment_received,
                     status=Booking.Status.CONFIRMED, source=Booking.Source.MANUAL, created_by=request.user,
-                    payment_method=request.POST.get("payment_method", Booking.PaymentMethod.TURF),
+                    payment_method=payment_method,
                     notes=request.POST.get("notes", "").strip()[:500], price_snapshot=quote["price_snapshot"],
                 )
                 initial_payment = payment_received
                 if initial_payment:
-                    PaymentRecord.objects.create(booking=booking, amount=initial_payment, kind=PaymentRecord.Kind.ADVANCE, method=request.POST.get("payment_method", "cash"), received_by=request.user)
+                    PaymentRecord.objects.create(booking=booking, amount=initial_payment, kind=PaymentRecord.Kind.ADVANCE, method=payment_method, received_by=request.user)
                     _sync_payment_status(booking)
             _audit(request, "booking_created_manual", booking, f"Manual booking created for {booking.team_name or name}.")
             messages.success(request, f"Booking {booking.reference} added to the schedule.")
@@ -273,11 +285,20 @@ def owner_availability(request):
             pass
     if request.method == "POST":
         try:
-            closure_value = request.POST.get("closure_date", "")
+            closure_value = request.POST.get("closure_date", "").strip()
             if closure_value:
-                closure = SpecialClosure.objects.create(play_date=date.fromisoformat(closure_value), title=request.POST.get("closure_title", "").strip()[:120])
+                closure_date = date.fromisoformat(closure_value)
+                closure_title = request.POST.get("closure_title", "").strip()[:120]
+                closure, created = SpecialClosure.objects.get_or_create(
+                    play_date=closure_date,
+                    defaults={"title": closure_title, "is_closed": True},
+                )
+                if not created:
+                    closure.title = closure_title or closure.title
+                    closure.is_closed = True
+                    closure.save(update_fields=["title", "is_closed"])
                 _audit(request, "special_closure_added", closure, f"Closed the turf on {closure.play_date}.")
-                messages.success(request, "Special closure added.")
+                messages.success(request, "Special closure added." if created else "Special closure updated.")
                 return redirect("owner_availability")
             block_date = date.fromisoformat(request.POST.get("play_date", ""))
             start_value, end_value = request.POST.get("start_time", ""), request.POST.get("end_time", "")
@@ -285,7 +306,7 @@ def owner_availability(request):
             end = datetime.strptime(end_value, "%H:%M").time() if end_value else None
             if bool(start) != bool(end) or (start and start == end):
                 raise ValueError
-            end_day_offset = int(request.POST.get("end_day_offset", "0") or 0)
+            end_day_offset = parse_bounded_int(request.POST.get("end_day_offset"), default=0, min_value=0, max_value=1, label="Day offset")
             if start and end and end < start:
                 end_day_offset = 1
             block = BlockedSlot.objects.create(field=field_obj, play_date=block_date, start_time=start, end_time=end, end_day_offset=end_day_offset, reason=request.POST.get("reason", "").strip()[:140], created_by=request.user)
@@ -332,20 +353,18 @@ def owner_settings(request):
     profile = TurfProfile.current()
     if request.method == "POST":
         try:
-            weekday = int(request.POST.get("weekday_rate", "0"))
-            weekend = int(request.POST.get("weekend_rate", "0"))
-            advance = int(request.POST.get("advance_percent", "30"))
-            if min(weekday, weekend) < 0 or not 0 <= advance <= 100:
-                raise ValueError
+            weekday = parse_bounded_int(request.POST.get("weekday_rate"), default=0, min_value=0, label="Weekday rate")
+            weekend = parse_bounded_int(request.POST.get("weekend_rate"), default=0, min_value=0, label="Weekend rate")
+            advance = parse_bounded_int(request.POST.get("advance_percent"), default=30, min_value=0, max_value=100, label="Advance percentage")
             profile.name = request.POST.get("name", "").strip()[:120] or profile.name
             profile.tagline = request.POST.get("tagline", "").strip()[:180]
             profile.address = request.POST.get("address", "").strip()[:240]
             profile.phone = request.POST.get("phone", "").strip()[:32]
             profile.whatsapp = request.POST.get("whatsapp", "").strip()[:32]
             profile.email = request.POST.get("email", "").strip()[:254]
-            profile.maps_url = request.POST.get("maps_url", "").strip()
-            profile.latitude = request.POST.get("latitude") or None
-            profile.longitude = request.POST.get("longitude") or None
+            profile.maps_url = validate_http_url(request.POST.get("maps_url", ""))
+            profile.latitude = parse_coordinate(request.POST.get("latitude"), min_value=-90, max_value=90, label="Latitude")
+            profile.longitude = parse_coordinate(request.POST.get("longitude"), min_value=-180, max_value=180, label="Longitude")
             profile.booking_instructions = request.POST.get("booking_instructions", "").strip()
             profile.cancellation_policy = request.POST.get("cancellation_policy", "").strip()
             profile.payment_details = request.POST.get("payment_details", "").strip()
@@ -361,29 +380,31 @@ def owner_settings(request):
             messages.success(request, "Turf settings saved.")
             return redirect("owner_settings")
         except (ValueError, TypeError):
-            messages.error(request, "Check rates, map coordinates and deposit percentage, then try again.")
+            messages.error(request, "Check rates, map link, coordinates and deposit percentage, then try again.")
     return render(request, "turf/owner_settings.html", {"profile": profile, "fields": TurfField.objects.all(), "hours": OperatingHours.objects.all(), "rules": PricingRule.objects.select_related("field").all()})
 
 
 @workspace_required("settings")
 def owner_fields(request):
     if request.method == "POST":
-        field_id = request.POST.get("field_id")
-        field_obj = get_object_or_404(TurfField, pk=field_id) if field_id else TurfField()
-        field_obj.name = request.POST.get("name", "").strip()[:100]
-        field_obj.description = request.POST.get("description", "").strip()[:240]
-        field_obj.size = request.POST.get("size", "").strip()[:40]
-        field_obj.surface = request.POST.get("surface", "").strip()[:60]
-        field_obj.is_indoor = request.POST.get("is_indoor") == "on"
-        field_obj.has_lighting = request.POST.get("has_lighting") == "on"
-        field_obj.slot_granularity_minutes = int(request.POST.get("slot_granularity_minutes", "30"))
-        field_obj.minimum_minutes = int(request.POST.get("minimum_minutes", "60"))
-        field_obj.is_active = request.POST.get("is_active") == "on"
-        if field_obj.name and field_obj.slot_granularity_minutes > 0 and field_obj.minimum_minutes > 0:
+        try:
+            raw_field_id = request.POST.get("field_id")
+            field_obj = get_object_or_404(TurfField, pk=parse_positive_int(raw_field_id, label="field")) if raw_field_id else TurfField()
+            field_obj.name = request.POST.get("name", "").strip()[:100]
+            field_obj.description = request.POST.get("description", "").strip()[:240]
+            field_obj.size = request.POST.get("size", "").strip()[:40]
+            field_obj.surface = request.POST.get("surface", "").strip()[:60]
+            field_obj.is_indoor = request.POST.get("is_indoor") == "on"
+            field_obj.has_lighting = request.POST.get("has_lighting") == "on"
+            field_obj.slot_granularity_minutes = parse_bounded_int(request.POST.get("slot_granularity_minutes"), default=30, min_value=15, max_value=240, label="Slot interval")
+            field_obj.minimum_minutes = parse_bounded_int(request.POST.get("minimum_minutes"), default=60, min_value=15, max_value=1440, label="Minimum booking")
+            field_obj.is_active = request.POST.get("is_active") == "on"
+            if not field_obj.name:
+                raise ValueError("Enter a name and valid slot lengths.")
             field_obj.save()
             _audit(request, "field_saved", field_obj, f"Field {field_obj.name} saved.")
             messages.success(request, "Field saved.")
-        else:
+        except ValueError:
             messages.error(request, "Enter a name and valid slot lengths.")
         return redirect("owner_fields")
     return render(request, "turf/owner_fields.html", {"profile": TurfProfile.current(), "fields": TurfField.objects.all()})
@@ -393,7 +414,7 @@ def owner_fields(request):
 def owner_hours(request):
     if request.method == "POST":
         try:
-            weekday = int(request.POST.get("weekday", "0"))
+            weekday = parse_bounded_int(request.POST.get("weekday"), default=0, min_value=0, max_value=6, label="Weekday")
             profile = TurfProfile.current()
             hours = OperatingHours.objects.get_or_create(weekday=weekday, defaults={
                 "opens_at": profile.opening_time, "closes_at": profile.closing_time,
@@ -427,28 +448,39 @@ def owner_hours(request):
 def owner_pricing(request):
     if request.method == "POST":
         if request.POST.get("delete_id"):
-            rule = get_object_or_404(PricingRule, pk=request.POST["delete_id"])
+            try:
+                delete_id = parse_positive_int(request.POST.get("delete_id"), label="pricing rule")
+            except ValueError:
+                messages.error(request, "Select a valid pricing rule to remove.")
+                return redirect("owner_pricing")
+            rule = get_object_or_404(PricingRule, pk=delete_id)
             _audit(request, "pricing_rule_removed", rule, f"Pricing rule {rule.label} removed.")
             rule.delete()
             messages.success(request, "Pricing rule removed.")
             return redirect("owner_pricing")
         try:
             rule_id = request.POST.get("rule_id")
-            rule = get_object_or_404(PricingRule, pk=rule_id) if rule_id else PricingRule()
-            rule.kind = request.POST.get("kind", PricingRule.Kind.WEEKDAY)
+            rule = get_object_or_404(PricingRule, pk=parse_positive_int(rule_id, label="pricing rule")) if rule_id else PricingRule()
+            kind = request.POST.get("kind", PricingRule.Kind.WEEKDAY)
+            if kind not in PricingRule.Kind.values:
+                raise ValueError
+            rule.kind = kind
             rule.label = request.POST.get("label", "").strip()[:80]
-            rule.hourly_rate = int(request.POST.get("hourly_rate", "0"))
-            rule.priority = int(request.POST.get("priority", "10"))
+            rule.hourly_rate = parse_bounded_int(request.POST.get("hourly_rate"), default=0, min_value=0, label="Hourly rate")
+            rule.priority = parse_bounded_int(request.POST.get("priority"), default=10, min_value=0, max_value=100, label="Priority")
             field_id = request.POST.get("field")
-            rule.field = TurfField.objects.filter(pk=field_id).first() if field_id else None
-            date_value = request.POST.get("play_date", "")
+            rule.field = TurfField.objects.filter(pk=parse_positive_int(field_id, label="field")).first() if field_id else None
+            date_value = request.POST.get("play_date", "").strip()
             rule.play_date = date.fromisoformat(date_value) if date_value else None
-            rule.weekdays = [int(v) for v in request.POST.getlist("weekdays")]
+            rule.weekdays = sorted({parse_bounded_int(v, min_value=0, max_value=6, label="Weekday") for v in request.POST.getlist("weekdays")})
             starts, ends = request.POST.get("starts_at", ""), request.POST.get("ends_at", "")
             rule.starts_at = datetime.strptime(starts, "%H:%M").time() if starts else None
             rule.ends_at = datetime.strptime(ends, "%H:%M").time() if ends else None
-            rule.is_active = request.POST.get("is_active") == "on"
-            if rule.hourly_rate < 0 or not rule.label:
+            if "is_active" in request.POST:
+                rule.is_active = request.POST.get("is_active") == "on"
+            elif not rule_id:
+                rule.is_active = True
+            if not rule.label or (rule.kind == PricingRule.Kind.SPECIAL_DATE and not rule.play_date):
                 raise ValueError
             rule.save()
             _audit(request, "pricing_rule_saved", rule, f"Pricing rule {rule.label} saved.")
@@ -487,17 +519,22 @@ def owner_gallery(request):
 def owner_expenses(request):
     if request.method == "POST":
         try:
+            expense_date = date.fromisoformat(request.POST.get("date", "").strip())
+            category = request.POST.get("category", Expense.Category.OTHER)
+            if category not in Expense.Category.values:
+                raise ValueError
+            description = request.POST.get("description", "").strip()[:180]
+            amount = parse_positive_int(request.POST.get("amount"), label="Amount")
+            if not description:
+                raise ValueError
             expense = Expense.objects.create(
-                date=date.fromisoformat(request.POST.get("date", "")),
-                category=request.POST.get("category", Expense.Category.OTHER),
-                description=request.POST.get("description", "").strip()[:180],
-                amount=int(request.POST.get("amount", "0")),
+                date=expense_date,
+                category=category,
+                description=description,
+                amount=amount,
                 receipt_reference=request.POST.get("receipt_reference", "").strip()[:100],
                 created_by=request.user,
             )
-            if expense.amount <= 0 or not expense.description:
-                expense.delete()
-                raise ValueError
             _audit(request, "expense_created", expense, f"৳{expense.amount} expense recorded.")
             messages.success(request, "Expense saved.")
             return redirect("owner_expenses")
@@ -536,14 +573,33 @@ def owner_reports(request):
 def owner_export(request):
     start, end = _selected_dates(request)
     bookings = Booking.objects.filter(play_date__gte=start, play_date__lte=end).select_related("customer", "field").prefetch_related("payments")
+    headers = ["Reference", "Date", "Start", "End", "Field", "Team", "Customer", "Phone", "Total BDT", "Paid BDT", "Due BDT", "Booking status", "Payment status"]
+    rows = [
+        [
+            safe_spreadsheet_cell(booking.reference),
+            booking.play_date.isoformat(),
+            booking.start_time.strftime("%H:%M"),
+            booking.end_time.strftime("%H:%M"),
+            safe_spreadsheet_cell(str(booking.field or "")),
+            safe_spreadsheet_cell(booking.team_name),
+            safe_spreadsheet_cell(booking.customer.name),
+            safe_spreadsheet_cell(booking.customer.phone),
+            booking.total_amount,
+            booking.paid_amount,
+            booking.amount_due,
+            booking.status,
+            booking.payment_status,
+        ]
+        for booking in bookings
+    ]
     if request.GET.get("format") == "xlsx":
         from openpyxl import Workbook
         workbook = Workbook()
         sheet = workbook.active
         sheet.title = "Bookings"
-        sheet.append(["Reference", "Date", "Start", "End", "Field", "Team", "Customer", "Phone", "Total BDT", "Paid BDT", "Due BDT", "Booking status", "Payment status"])
-        for booking in bookings:
-            sheet.append([booking.reference, booking.play_date.isoformat(), booking.start_time.strftime("%H:%M"), booking.end_time.strftime("%H:%M"), str(booking.field or ""), booking.team_name, booking.customer.name, booking.customer.phone, booking.total_amount, booking.paid_amount, booking.amount_due, booking.status, booking.payment_status])
+        sheet.append(headers)
+        for row in rows:
+            sheet.append(row)
         output = BytesIO()
         workbook.save(output)
         response = HttpResponse(output.getvalue(), content_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
@@ -552,9 +608,8 @@ def owner_export(request):
     response = HttpResponse(content_type="text/csv; charset=utf-8")
     response["Content-Disposition"] = "attachment; filename=dipu-turf-bookings.csv"
     writer = csv.writer(response)
-    writer.writerow(["Reference", "Date", "Start", "End", "Field", "Team", "Customer", "Phone", "Total BDT", "Paid BDT", "Due BDT", "Booking status", "Payment status"])
-    for booking in bookings:
-        writer.writerow([booking.reference, booking.play_date, booking.start_time, booking.end_time, booking.field or "", booking.team_name, booking.customer.name, booking.customer.phone, booking.total_amount, booking.paid_amount, booking.amount_due, booking.status, booking.payment_status])
+    writer.writerow(headers)
+    writer.writerows(rows)
     return response
 
 
@@ -562,8 +617,16 @@ def owner_export(request):
 def owner_customers(request):
     query = request.GET.get("q", "").strip()
     if request.method == "POST":
-        customer = get_object_or_404(Customer, pk=request.POST.get("customer_id"))
-        customer.email = request.POST.get("email", "").strip()[:254]
+        try:
+            customer_id = parse_positive_int(request.POST.get("customer_id"), label="customer")
+            email = request.POST.get("email", "").strip()[:254]
+            if email:
+                validate_email(email)
+        except (ValueError, ValidationError):
+            messages.error(request, "Enter a valid email address for the player record.")
+            return redirect("owner_customers")
+        customer = get_object_or_404(Customer, pk=customer_id)
+        customer.email = email
         customer.notes = request.POST.get("notes", "").strip()[:2000]
         customer.save(update_fields=["email", "notes", "updated_at"])
         _audit(request, "customer_updated", customer, f"Player record updated for {customer.name}.")
@@ -588,18 +651,25 @@ def owner_managers(request):
         raise PermissionDenied
     if request.method == "POST":
         if request.POST.get("remove_id"):
-            member = get_object_or_404(WorkspaceMember, pk=request.POST["remove_id"])
+            try:
+                remove_id = parse_positive_int(request.POST.get("remove_id"), label="manager")
+            except ValueError:
+                messages.error(request, "Select a valid workspace member.")
+                return redirect("owner_managers")
+            member = get_object_or_404(WorkspaceMember, pk=remove_id)
             member.is_active = False
             member.save(update_fields=["is_active"])
+            _audit(request, "workspace_member_removed", member, f"Workspace access revoked for {member.user.username}.")
             messages.success(request, "Workspace access removed.")
         else:
             username = request.POST.get("username", "").strip()
             password = request.POST.get("password", "")
-            if not username or len(password) < 10 or User.objects.filter(username=username).exists():
+            role = request.POST.get("role", "manager").strip()[:20] or "manager"
+            if not username or len(password) < 10 or User.objects.filter(username__iexact=username).exists():
                 messages.error(request, "Choose an unused username and a password with at least 10 characters.")
             else:
                 user = User.objects.create_user(username=username, password=password, first_name=request.POST.get("name", "").strip()[:100])
-                WorkspaceMember.objects.create(user=user, role=request.POST.get("role", "manager"))
+                WorkspaceMember.objects.create(user=user, role=role)
                 _audit(request, "workspace_member_added", user, f"Workspace access added for {username}.")
                 messages.success(request, f"{username} can now sign in as a manager.")
         return redirect("owner_managers")
@@ -620,6 +690,7 @@ def owner_qr(request):
         qr_obj.is_active = False
         qr_obj.revoked_at = timezone.now()
         qr_obj.save(update_fields=["is_active", "revoked_at"])
+        _audit(request, "booking_qr_revoked", qr_obj, "Public booking QR code revoked.")
         messages.success(request, "Old QR code revoked. A new code is ready.")
         return HttpResponseRedirect(reverse("owner_qr"))
     output = BytesIO()
