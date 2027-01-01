@@ -12,6 +12,7 @@ from django.contrib.auth.forms import PasswordChangeForm
 from django.contrib.auth.models import User
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.core.files.base import ContentFile
+from django.core.validators import validate_email
 from django.db import transaction
 from django.db.models import Case, Count, F, IntegerField, Q, Sum, When
 from django.http import HttpResponse
@@ -616,8 +617,16 @@ def owner_export(request):
 def owner_customers(request):
     query = request.GET.get("q", "").strip()
     if request.method == "POST":
-        customer = get_object_or_404(Customer, pk=request.POST.get("customer_id"))
-        customer.email = request.POST.get("email", "").strip()[:254]
+        try:
+            customer_id = parse_positive_int(request.POST.get("customer_id"), label="customer")
+            email = request.POST.get("email", "").strip()[:254]
+            if email:
+                validate_email(email)
+        except (ValueError, ValidationError):
+            messages.error(request, "Enter a valid email address for the player record.")
+            return redirect("owner_customers")
+        customer = get_object_or_404(Customer, pk=customer_id)
+        customer.email = email
         customer.notes = request.POST.get("notes", "").strip()[:2000]
         customer.save(update_fields=["email", "notes", "updated_at"])
         _audit(request, "customer_updated", customer, f"Player record updated for {customer.name}.")
@@ -642,18 +651,25 @@ def owner_managers(request):
         raise PermissionDenied
     if request.method == "POST":
         if request.POST.get("remove_id"):
-            member = get_object_or_404(WorkspaceMember, pk=request.POST["remove_id"])
+            try:
+                remove_id = parse_positive_int(request.POST.get("remove_id"), label="manager")
+            except ValueError:
+                messages.error(request, "Select a valid workspace member.")
+                return redirect("owner_managers")
+            member = get_object_or_404(WorkspaceMember, pk=remove_id)
             member.is_active = False
             member.save(update_fields=["is_active"])
+            _audit(request, "workspace_member_removed", member, f"Workspace access revoked for {member.user.username}.")
             messages.success(request, "Workspace access removed.")
         else:
             username = request.POST.get("username", "").strip()
             password = request.POST.get("password", "")
-            if not username or len(password) < 10 or User.objects.filter(username=username).exists():
+            role = request.POST.get("role", "manager").strip()[:20] or "manager"
+            if not username or len(password) < 10 or User.objects.filter(username__iexact=username).exists():
                 messages.error(request, "Choose an unused username and a password with at least 10 characters.")
             else:
                 user = User.objects.create_user(username=username, password=password, first_name=request.POST.get("name", "").strip()[:100])
-                WorkspaceMember.objects.create(user=user, role=request.POST.get("role", "manager"))
+                WorkspaceMember.objects.create(user=user, role=role)
                 _audit(request, "workspace_member_added", user, f"Workspace access added for {username}.")
                 messages.success(request, f"{username} can now sign in as a manager.")
         return redirect("owner_managers")
@@ -674,6 +690,7 @@ def owner_qr(request):
         qr_obj.is_active = False
         qr_obj.revoked_at = timezone.now()
         qr_obj.save(update_fields=["is_active", "revoked_at"])
+        _audit(request, "booking_qr_revoked", qr_obj, "Public booking QR code revoked.")
         messages.success(request, "Old QR code revoked. A new code is ready.")
         return HttpResponseRedirect(reverse("owner_qr"))
     output = BytesIO()
