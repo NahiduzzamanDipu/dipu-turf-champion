@@ -1,9 +1,10 @@
 import unittest
 from datetime import date, datetime, time
+from decimal import Decimal
 from types import SimpleNamespace
 
 from turf.schedule import booking_for_slot, compute_slot_rate, rule_matches_time, select_contiguous_slots
-from turf.utils import parse_bounded_int, parse_positive_int, safe_spreadsheet_cell
+from turf.utils import parse_bounded_int, parse_coordinate, parse_positive_int, safe_spreadsheet_cell, validate_http_url
 
 
 class ScheduleHelpersTests(unittest.TestCase):
@@ -122,6 +123,18 @@ class ExportUtilsTests(unittest.TestCase):
         for bad_id in ("", "0", "-3", "abc"):
             with self.assertRaises(ValueError):
                 parse_positive_int(bad_id, label="field")
+
+    def test_parse_coordinate_and_validate_http_url(self):
+        self.assertIsNone(parse_coordinate(" ", min_value=-90, max_value=90, label="Latitude"))
+        self.assertEqual(parse_coordinate("23.7805734", min_value=-90, max_value=90, label="Latitude"), Decimal("23.780573"))
+        for bad_coord in ("95", "-91", "NaN", "abc"):
+            with self.assertRaises(ValueError):
+                parse_coordinate(bad_coord, min_value=-90, max_value=90, label="Latitude")
+        self.assertEqual(validate_http_url(""), "")
+        self.assertEqual(validate_http_url(" https://maps.google.com/?q=1,2 "), "https://maps.google.com/?q=1,2")
+        for bad_url in ("javascript:alert(1)", "ftp://example.com", "not-a-url"):
+            with self.assertRaises(ValueError):
+                validate_http_url(bad_url)
 
 
 if __name__ == "__main__":

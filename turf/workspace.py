@@ -24,7 +24,7 @@ from .models import (
     GalleryPhoto, OperatingHours, PaymentRecord, PricingRule, SpecialClosure,
     TurfField, TurfProfile, WorkspaceMember, build_slots, validate_booking_slot,
 )
-from .utils import parse_bounded_int, parse_positive_int, safe_spreadsheet_cell
+from .utils import parse_bounded_int, parse_coordinate, parse_positive_int, safe_spreadsheet_cell, validate_http_url
 
 
 def workspace_required(permission=None):
@@ -343,20 +343,18 @@ def owner_settings(request):
     profile = TurfProfile.current()
     if request.method == "POST":
         try:
-            weekday = int(request.POST.get("weekday_rate", "0"))
-            weekend = int(request.POST.get("weekend_rate", "0"))
-            advance = int(request.POST.get("advance_percent", "30"))
-            if min(weekday, weekend) < 0 or not 0 <= advance <= 100:
-                raise ValueError
+            weekday = parse_bounded_int(request.POST.get("weekday_rate"), default=0, min_value=0, label="Weekday rate")
+            weekend = parse_bounded_int(request.POST.get("weekend_rate"), default=0, min_value=0, label="Weekend rate")
+            advance = parse_bounded_int(request.POST.get("advance_percent"), default=30, min_value=0, max_value=100, label="Advance percentage")
             profile.name = request.POST.get("name", "").strip()[:120] or profile.name
             profile.tagline = request.POST.get("tagline", "").strip()[:180]
             profile.address = request.POST.get("address", "").strip()[:240]
             profile.phone = request.POST.get("phone", "").strip()[:32]
             profile.whatsapp = request.POST.get("whatsapp", "").strip()[:32]
             profile.email = request.POST.get("email", "").strip()[:254]
-            profile.maps_url = request.POST.get("maps_url", "").strip()
-            profile.latitude = request.POST.get("latitude") or None
-            profile.longitude = request.POST.get("longitude") or None
+            profile.maps_url = validate_http_url(request.POST.get("maps_url", ""))
+            profile.latitude = parse_coordinate(request.POST.get("latitude"), min_value=-90, max_value=90, label="Latitude")
+            profile.longitude = parse_coordinate(request.POST.get("longitude"), min_value=-180, max_value=180, label="Longitude")
             profile.booking_instructions = request.POST.get("booking_instructions", "").strip()
             profile.cancellation_policy = request.POST.get("cancellation_policy", "").strip()
             profile.payment_details = request.POST.get("payment_details", "").strip()
@@ -372,29 +370,31 @@ def owner_settings(request):
             messages.success(request, "Turf settings saved.")
             return redirect("owner_settings")
         except (ValueError, TypeError):
-            messages.error(request, "Check rates, map coordinates and deposit percentage, then try again.")
+            messages.error(request, "Check rates, map link, coordinates and deposit percentage, then try again.")
     return render(request, "turf/owner_settings.html", {"profile": profile, "fields": TurfField.objects.all(), "hours": OperatingHours.objects.all(), "rules": PricingRule.objects.select_related("field").all()})
 
 
 @workspace_required("settings")
 def owner_fields(request):
     if request.method == "POST":
-        field_id = request.POST.get("field_id")
-        field_obj = get_object_or_404(TurfField, pk=field_id) if field_id else TurfField()
-        field_obj.name = request.POST.get("name", "").strip()[:100]
-        field_obj.description = request.POST.get("description", "").strip()[:240]
-        field_obj.size = request.POST.get("size", "").strip()[:40]
-        field_obj.surface = request.POST.get("surface", "").strip()[:60]
-        field_obj.is_indoor = request.POST.get("is_indoor") == "on"
-        field_obj.has_lighting = request.POST.get("has_lighting") == "on"
-        field_obj.slot_granularity_minutes = int(request.POST.get("slot_granularity_minutes", "30"))
-        field_obj.minimum_minutes = int(request.POST.get("minimum_minutes", "60"))
-        field_obj.is_active = request.POST.get("is_active") == "on"
-        if field_obj.name and field_obj.slot_granularity_minutes > 0 and field_obj.minimum_minutes > 0:
+        try:
+            raw_field_id = request.POST.get("field_id")
+            field_obj = get_object_or_404(TurfField, pk=parse_positive_int(raw_field_id, label="field")) if raw_field_id else TurfField()
+            field_obj.name = request.POST.get("name", "").strip()[:100]
+            field_obj.description = request.POST.get("description", "").strip()[:240]
+            field_obj.size = request.POST.get("size", "").strip()[:40]
+            field_obj.surface = request.POST.get("surface", "").strip()[:60]
+            field_obj.is_indoor = request.POST.get("is_indoor") == "on"
+            field_obj.has_lighting = request.POST.get("has_lighting") == "on"
+            field_obj.slot_granularity_minutes = parse_bounded_int(request.POST.get("slot_granularity_minutes"), default=30, min_value=15, max_value=240, label="Slot interval")
+            field_obj.minimum_minutes = parse_bounded_int(request.POST.get("minimum_minutes"), default=60, min_value=15, max_value=1440, label="Minimum booking")
+            field_obj.is_active = request.POST.get("is_active") == "on"
+            if not field_obj.name:
+                raise ValueError("Enter a name and valid slot lengths.")
             field_obj.save()
             _audit(request, "field_saved", field_obj, f"Field {field_obj.name} saved.")
             messages.success(request, "Field saved.")
-        else:
+        except ValueError:
             messages.error(request, "Enter a name and valid slot lengths.")
         return redirect("owner_fields")
     return render(request, "turf/owner_fields.html", {"profile": TurfProfile.current(), "fields": TurfField.objects.all()})
