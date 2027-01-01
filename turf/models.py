@@ -8,6 +8,8 @@ from django.core.exceptions import ValidationError
 from django.db import models
 from django.utils import timezone
 
+from .schedule import booking_for_slot, select_contiguous_slots
+
 
 def generate_qr_token():
     return secrets.token_urlsafe(24)
@@ -411,15 +413,8 @@ def build_slots(profile, play_date, field_obj=None, exclude_booking=None):
         if cursor.date() in closures:
             cursor += duration
             continue
-        overlaps_booking = False
-        for booking in bookings:
-            if field_obj and booking.field_id and booking.field_id != field_obj.id:
-                continue
-            booked_start = datetime.combine(booking.play_date, booking.start_time)
-            booked_end = datetime.combine(booking.play_date + timedelta(days=booking.end_day_offset), booking.end_time)
-            if booked_start < end and booked_end > cursor:
-                overlaps_booking = True
-                break
+        matched_booking = booking_for_slot(bookings, field_obj.id if field_obj else None, cursor, end)
+        overlaps_booking = matched_booking is not None
         overlaps_block = False
         for block in blocks:
             if block.start_time is None:
@@ -440,7 +435,7 @@ def build_slots(profile, play_date, field_obj=None, exclude_booking=None):
             "end_day_offset": (end.date() - cursor.date()).days,
             "available": not (overlaps_booking or overlaps_block or is_past),
             "price": amount, "price_snapshot": price_snapshot,
-            "booking": next((b for b in bookings if datetime.combine(b.play_date, b.start_time) <= cursor < datetime.combine(b.play_date + timedelta(days=b.end_day_offset), b.end_time)), None),
+            "booking": matched_booking,
         })
         cursor += duration
     return sorted(slots, key=lambda slot: (slot["date"], slot["start"]))
@@ -448,24 +443,9 @@ def build_slots(profile, play_date, field_obj=None, exclude_booking=None):
 
 def validate_booking_slot(profile, play_date, start_time, slot_count=1, field_obj=None, exclude_booking=None):
     slots = build_slots(profile, play_date, field_obj, exclude_booking=exclude_booking)
-    first = next((i for i, slot in enumerate(slots) if slot["start"] == start_time), None)
-    if first is None or slot_count < 1:
-        raise ValidationError("Choose a valid start time and duration.")
-    selection = slots[first:first + slot_count]
-    if len(selection) != slot_count or any(not slot["available"] for slot in selection):
-        raise ValidationError("One or more selected slots are unavailable. Please choose another time.")
-    for previous, current in zip(selection, selection[1:]):
-        previous_end = datetime.combine(previous["date"] + timedelta(days=previous["end_day_offset"]), previous["end"])
-        current_start = datetime.combine(current["date"], current["start"])
-        if previous_end != current_start:
-            raise ValidationError("Choose a continuous run of open slots.")
-    if slot_count * (field_obj.slot_granularity_minutes if field_obj else profile.slot_minutes) < (field_obj.minimum_minutes if field_obj else 0):
-        raise ValidationError("This field has a longer minimum booking duration.")
-    total = sum(slot["price"] for slot in selection)
-    return {
-        "start": datetime.combine(play_date, selection[0]["start"]),
-        "end": datetime.combine(play_date + timedelta(days=selection[-1]["end_day_offset"]), selection[-1]["end"]),
-        "duration_minutes": slot_count * (field_obj.slot_granularity_minutes if field_obj else profile.slot_minutes),
-        "price": total,
-        "price_snapshot": [segment for slot in selection for segment in slot["price_snapshot"]],
-    }
+    slot_minutes = field_obj.slot_granularity_minutes if field_obj else profile.slot_minutes
+    minimum_minutes = field_obj.minimum_minutes if field_obj else 0
+    try:
+        return select_contiguous_slots(slots, play_date, start_time, slot_count, slot_minutes, minimum_minutes)
+    except ValueError as exc:
+        raise ValidationError(str(exc)) from exc

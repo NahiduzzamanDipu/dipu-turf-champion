@@ -1,0 +1,77 @@
+import unittest
+from datetime import date, datetime, time
+from types import SimpleNamespace
+
+from turf.schedule import booking_for_slot, select_contiguous_slots
+
+
+class ScheduleHelpersTests(unittest.TestCase):
+    def test_booking_for_slot_respects_field_scope_and_overlap(self):
+        bookings = [
+            SimpleNamespace(field_id=1, play_date=date(2027, 1, 1), start_time=time(18, 0), end_time=time(19, 0), end_day_offset=0),
+            SimpleNamespace(field_id=2, play_date=date(2027, 1, 1), start_time=time(19, 30), end_time=time(20, 30), end_day_offset=0),
+        ]
+        self.assertIsNone(booking_for_slot(bookings, 2, datetime(2027, 1, 1, 18, 0), datetime(2027, 1, 1, 18, 30)))
+        matched = booking_for_slot(bookings, 2, datetime(2027, 1, 1, 19, 0), datetime(2027, 1, 1, 20, 0))
+        self.assertIs(matched, bookings[1])
+
+    def test_select_contiguous_slots_uses_exact_end_date_across_midnight(self):
+        slots = [
+            {
+                "date": date(2027, 1, 1),
+                "end_date": date(2027, 1, 2),
+                "start": time(23, 30),
+                "end": time(0, 0),
+                "end_day_offset": 1,
+                "available": True,
+                "price": 750,
+                "price_snapshot": [{"rate": 1500}],
+            },
+            {
+                "date": date(2027, 1, 2),
+                "end_date": date(2027, 1, 2),
+                "start": time(0, 0),
+                "end": time(0, 30),
+                "end_day_offset": 0,
+                "available": True,
+                "price": 750,
+                "price_snapshot": [{"rate": 1500}],
+            },
+        ]
+        quote = select_contiguous_slots(slots, date(2027, 1, 1), time(23, 30), 2, 30, minimum_minutes=60)
+        self.assertEqual(quote["start"], datetime(2027, 1, 1, 23, 30))
+        self.assertEqual(quote["end"], datetime(2027, 1, 2, 0, 30))
+        self.assertEqual(quote["duration_minutes"], 60)
+        self.assertEqual(quote["price"], 1500)
+
+    def test_select_contiguous_slots_rejects_gaps_and_short_duration(self):
+        slots = [
+            {
+                "date": date(2027, 1, 1),
+                "end_date": date(2027, 1, 1),
+                "start": time(17, 0),
+                "end": time(17, 30),
+                "end_day_offset": 0,
+                "available": True,
+                "price": 600,
+                "price_snapshot": [],
+            },
+            {
+                "date": date(2027, 1, 1),
+                "end_date": date(2027, 1, 1),
+                "start": time(18, 0),
+                "end": time(18, 30),
+                "end_day_offset": 0,
+                "available": True,
+                "price": 600,
+                "price_snapshot": [],
+            },
+        ]
+        with self.assertRaises(ValueError):
+            select_contiguous_slots(slots, date(2027, 1, 1), time(17, 0), 1, 30, minimum_minutes=60)
+        with self.assertRaises(ValueError):
+            select_contiguous_slots(slots, date(2027, 1, 1), time(17, 0), 2, 30, minimum_minutes=60)
+
+
+if __name__ == "__main__":
+    unittest.main()
