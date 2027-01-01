@@ -3,6 +3,7 @@ from datetime import date, datetime, time
 from types import SimpleNamespace
 
 from turf.schedule import booking_for_slot, compute_slot_rate, rule_matches_time, select_contiguous_slots
+from turf.utils import safe_spreadsheet_cell
 
 
 class ScheduleHelpersTests(unittest.TestCase):
@@ -98,6 +99,18 @@ class ScheduleHelpersTests(unittest.TestCase):
         )
         self.assertEqual(total, 1600)
         self.assertEqual([s["label"] for s in segments], ["Weekday", "Weekday", "Late night", "Late night"])
+
+
+class ExportUtilsTests(unittest.TestCase):
+    def test_safe_spreadsheet_cell_neutralizes_formula_prefixes(self):
+        self.assertEqual(safe_spreadsheet_cell("=SUM(A1:A2)"), "'=SUM(A1:A2)")
+        self.assertEqual(safe_spreadsheet_cell(" +cmd"), "' +cmd")
+        self.assertEqual(safe_spreadsheet_cell("-100"), "'-100")
+        self.assertEqual(safe_spreadsheet_cell("@user"), "'@user")
+        self.assertEqual(safe_spreadsheet_cell("\t=1+1"), "'\t=1+1")
+        self.assertEqual(safe_spreadsheet_cell("Friday Night FC"), "Friday Night FC")
+        self.assertEqual(safe_spreadsheet_cell(1200), 1200)
+        self.assertEqual(safe_spreadsheet_cell(None), "")
 
 
 if __name__ == "__main__":

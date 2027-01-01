@@ -24,6 +24,7 @@ from .models import (
     GalleryPhoto, OperatingHours, PaymentRecord, PricingRule, SpecialClosure,
     TurfField, TurfProfile, WorkspaceMember, build_slots, validate_booking_slot,
 )
+from .utils import safe_spreadsheet_cell
 
 
 def workspace_required(permission=None):
@@ -536,14 +537,33 @@ def owner_reports(request):
 def owner_export(request):
     start, end = _selected_dates(request)
     bookings = Booking.objects.filter(play_date__gte=start, play_date__lte=end).select_related("customer", "field").prefetch_related("payments")
+    headers = ["Reference", "Date", "Start", "End", "Field", "Team", "Customer", "Phone", "Total BDT", "Paid BDT", "Due BDT", "Booking status", "Payment status"]
+    rows = [
+        [
+            safe_spreadsheet_cell(booking.reference),
+            booking.play_date.isoformat(),
+            booking.start_time.strftime("%H:%M"),
+            booking.end_time.strftime("%H:%M"),
+            safe_spreadsheet_cell(str(booking.field or "")),
+            safe_spreadsheet_cell(booking.team_name),
+            safe_spreadsheet_cell(booking.customer.name),
+            safe_spreadsheet_cell(booking.customer.phone),
+            booking.total_amount,
+            booking.paid_amount,
+            booking.amount_due,
+            booking.status,
+            booking.payment_status,
+        ]
+        for booking in bookings
+    ]
     if request.GET.get("format") == "xlsx":
         from openpyxl import Workbook
         workbook = Workbook()
         sheet = workbook.active
         sheet.title = "Bookings"
-        sheet.append(["Reference", "Date", "Start", "End", "Field", "Team", "Customer", "Phone", "Total BDT", "Paid BDT", "Due BDT", "Booking status", "Payment status"])
-        for booking in bookings:
-            sheet.append([booking.reference, booking.play_date.isoformat(), booking.start_time.strftime("%H:%M"), booking.end_time.strftime("%H:%M"), str(booking.field or ""), booking.team_name, booking.customer.name, booking.customer.phone, booking.total_amount, booking.paid_amount, booking.amount_due, booking.status, booking.payment_status])
+        sheet.append(headers)
+        for row in rows:
+            sheet.append(row)
         output = BytesIO()
         workbook.save(output)
         response = HttpResponse(output.getvalue(), content_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
@@ -552,9 +572,8 @@ def owner_export(request):
     response = HttpResponse(content_type="text/csv; charset=utf-8")
     response["Content-Disposition"] = "attachment; filename=dipu-turf-bookings.csv"
     writer = csv.writer(response)
-    writer.writerow(["Reference", "Date", "Start", "End", "Field", "Team", "Customer", "Phone", "Total BDT", "Paid BDT", "Due BDT", "Booking status", "Payment status"])
-    for booking in bookings:
-        writer.writerow([booking.reference, booking.play_date, booking.start_time, booking.end_time, booking.field or "", booking.team_name, booking.customer.name, booking.customer.phone, booking.total_amount, booking.paid_amount, booking.amount_due, booking.status, booking.payment_status])
+    writer.writerow(headers)
+    writer.writerows(rows)
     return response
 
 
