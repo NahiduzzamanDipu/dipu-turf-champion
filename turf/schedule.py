@@ -1,4 +1,50 @@
 from datetime import datetime, timedelta
+from decimal import Decimal, ROUND_HALF_UP
+
+
+def rule_matches_time(starts_at, ends_at, current_time):
+    """Return True if current_time falls within [starts_at, ends_at), including overnight bands."""
+    if starts_at is not None and ends_at is not None:
+        if starts_at < ends_at:
+            return starts_at <= current_time < ends_at
+        if starts_at > ends_at:
+            return current_time >= starts_at or current_time < ends_at
+        return True
+    if starts_at is not None:
+        return current_time >= starts_at
+    if ends_at is not None:
+        return current_time < ends_at
+    return True
+
+
+def compute_slot_rate(start, end, weekday_rate, weekend_rate, weekend_days, rules):
+    """Calculate prorated slot total and 15-minute pricing segments for [start, end)."""
+    active_weekend_days = weekend_days or [4, 5]
+    cursor = start
+    total = Decimal("0")
+    segments = []
+    while cursor < end:
+        segment_end = min(end, cursor + timedelta(minutes=15))
+        current_date = cursor.date()
+        current_time = cursor.time()
+        is_weekend = current_date.weekday() in active_weekend_days
+        rate = weekend_rate if is_weekend else weekday_rate
+        label = "Weekend" if is_weekend else "Weekday"
+        for rule in rules:
+            applies = (
+                (rule.kind == "date" and rule.play_date == current_date)
+                or (rule.kind == "days" and current_date.weekday() in (rule.weekdays or []))
+                or (rule.kind == "weekend" and is_weekend)
+                or (rule.kind == "weekday" and not is_weekend)
+            )
+            if applies and rule_matches_time(rule.starts_at, rule.ends_at, current_time):
+                rate, label = rule.hourly_rate, rule.label
+                break
+        minutes = Decimal(str((segment_end - cursor).total_seconds())) / Decimal("60")
+        total += Decimal(rate) * minutes / Decimal("60")
+        segments.append({"start": cursor.isoformat(), "end": segment_end.isoformat(), "rate": rate, "label": label})
+        cursor = segment_end
+    return int(total.quantize(Decimal("1"), rounding=ROUND_HALF_UP)), segments
 
 
 def booking_for_slot(bookings, field_id, cursor, end):

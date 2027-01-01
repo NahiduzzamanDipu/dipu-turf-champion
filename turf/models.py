@@ -1,14 +1,13 @@
 import secrets
 import string
 from datetime import date, datetime, time, timedelta
-from decimal import Decimal, ROUND_HALF_UP
 
 from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.db import models
 from django.utils import timezone
 
-from .schedule import booking_for_slot, select_contiguous_slots
+from .schedule import booking_for_slot, compute_slot_rate, select_contiguous_slots
 
 
 def generate_qr_token():
@@ -361,30 +360,17 @@ def operating_windows(profile, play_date):
     return windows
 
 
-def _rate_for(profile, play_date, start, end, field_obj):
-    cursor = start
-    total = Decimal("0")
-    segments = []
-    while cursor < end:
-        segment_end = min(end, cursor + timedelta(minutes=15))
-        base_rate = profile.rate_for(cursor.date())
-        rules = PricingRule.objects.filter(is_active=True).filter(models.Q(field__isnull=True) | models.Q(field=field_obj))
-        rate, label = base_rate, "Weekend" if cursor.date().weekday() in (profile.weekend_days or [4, 5]) else "Weekday"
-        for rule in rules:
-            applies = (
-                (rule.kind == PricingRule.Kind.SPECIAL_DATE and rule.play_date == cursor.date())
-                or (rule.kind == PricingRule.Kind.SPECIFIC_DAYS and cursor.date().weekday() in rule.weekdays)
-                or (rule.kind == PricingRule.Kind.WEEKEND and cursor.date().weekday() in (profile.weekend_days or [4, 5]))
-                or (rule.kind == PricingRule.Kind.WEEKDAY and cursor.date().weekday() not in (profile.weekend_days or [4, 5]))
-            )
-            if applies and (rule.starts_at is None or rule.starts_at <= cursor.time()) and (rule.ends_at is None or rule.ends_at > cursor.time()):
-                rate, label = rule.hourly_rate, rule.label
-                break
-        minutes = Decimal(str((segment_end - cursor).total_seconds())) / Decimal("60")
-        total += Decimal(rate) * minutes / Decimal("60")
-        segments.append({"start": cursor.isoformat(), "end": segment_end.isoformat(), "rate": rate, "label": label})
-        cursor = segment_end
-    return int(total.quantize(Decimal("1"), rounding=ROUND_HALF_UP)), segments
+def _rate_for(profile, play_date, start, end, field_obj, rules=None):
+    if rules is None:
+        rules = list(PricingRule.objects.filter(is_active=True).filter(models.Q(field__isnull=True) | models.Q(field=field_obj)))
+    return compute_slot_rate(
+        start,
+        end,
+        profile.weekday_rate,
+        profile.weekend_rate,
+        profile.weekend_days,
+        rules,
+    )
 
 
 def build_slots(profile, play_date, field_obj=None, exclude_booking=None):
@@ -404,6 +390,7 @@ def build_slots(profile, play_date, field_obj=None, exclude_booking=None):
     if exclude_booking:
         bookings = bookings.exclude(pk=exclude_booking.pk)
     blocks = BlockedSlot.objects.filter(play_date__gte=lower_date, play_date__lte=play_date).filter(models.Q(field__isnull=True) | models.Q(field=field_obj))
+    pricing_rules = list(PricingRule.objects.filter(is_active=True).filter(models.Q(field__isnull=True) | models.Q(field=field_obj)))
     now = timezone.localtime().replace(tzinfo=None)
     slots = []
     for opening, closing in windows:
@@ -427,7 +414,7 @@ def build_slots(profile, play_date, field_obj=None, exclude_booking=None):
                 overlaps_block = True
                 break
         is_past = end <= now
-        amount, price_snapshot = _rate_for(profile, play_date, cursor, end, field_obj)
+        amount, price_snapshot = _rate_for(profile, play_date, cursor, end, field_obj, rules=pricing_rules)
         slots.append({
             "start": cursor.time(), "end": end.time(), "date": cursor.date(),
             "start_at": cursor.strftime("%Y-%m-%dT%H:%M"), "end_at": end.strftime("%Y-%m-%dT%H:%M"),

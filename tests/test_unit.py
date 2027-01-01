@@ -2,7 +2,7 @@ import unittest
 from datetime import date, datetime, time
 from types import SimpleNamespace
 
-from turf.schedule import booking_for_slot, select_contiguous_slots
+from turf.schedule import booking_for_slot, compute_slot_rate, rule_matches_time, select_contiguous_slots
 
 
 class ScheduleHelpersTests(unittest.TestCase):
@@ -71,6 +71,33 @@ class ScheduleHelpersTests(unittest.TestCase):
             select_contiguous_slots(slots, date(2027, 1, 1), time(17, 0), 1, 30, minimum_minutes=60)
         with self.assertRaises(ValueError):
             select_contiguous_slots(slots, date(2027, 1, 1), time(17, 0), 2, 30, minimum_minutes=60)
+
+    def test_rule_matches_time_and_overnight_pricing(self):
+        self.assertTrue(rule_matches_time(time(22, 0), time(2, 0), time(23, 30)))
+        self.assertTrue(rule_matches_time(time(22, 0), time(2, 0), time(1, 0)))
+        self.assertFalse(rule_matches_time(time(22, 0), time(2, 0), time(2, 0)))
+        rules = [
+            SimpleNamespace(
+                kind="weekday",
+                play_date=None,
+                weekdays=None,
+                starts_at=time(22, 0),
+                ends_at=time(2, 0),
+                hourly_rate=2000,
+                label="Late night",
+            )
+        ]
+        # 2027-01-03 is Sunday (weekday), 2027-01-04 is Monday (weekday)
+        total, segments = compute_slot_rate(
+            datetime(2027, 1, 3, 21, 30),
+            datetime(2027, 1, 3, 22, 30),
+            weekday_rate=1200,
+            weekend_rate=1500,
+            weekend_days=[4, 5],
+            rules=rules,
+        )
+        self.assertEqual(total, 1600)
+        self.assertEqual([s["label"] for s in segments], ["Weekday", "Weekday", "Late night", "Late night"])
 
 
 if __name__ == "__main__":
