@@ -24,7 +24,7 @@ from .models import (
     GalleryPhoto, OperatingHours, PaymentRecord, PricingRule, SpecialClosure,
     TurfField, TurfProfile, WorkspaceMember, build_slots, validate_booking_slot,
 )
-from .utils import safe_spreadsheet_cell
+from .utils import parse_bounded_int, parse_positive_int, safe_spreadsheet_cell
 
 
 def workspace_required(permission=None):
@@ -138,7 +138,12 @@ def booking_action(request, reference):
         if request.workspace_member and not request.workspace_member.can_manage_payments:
             raise PermissionDenied
         if action == "verify_payment":
-            payment = get_object_or_404(PaymentRecord, booking=booking, pk=request.POST.get("payment_id"), is_verified=False)
+            try:
+                payment_id = parse_positive_int(request.POST.get("payment_id"), label="payment")
+            except ValueError:
+                messages.error(request, "Choose a valid pending payment.")
+                return redirect("owner_dashboard")
+            payment = get_object_or_404(PaymentRecord, booking=booking, pk=payment_id, is_verified=False)
             payment.is_verified = True
             payment.received_by = request.user
             payment.save(update_fields=["is_verified", "received_by"])
@@ -147,10 +152,10 @@ def booking_action(request, reference):
             messages.success(request, "Transaction marked verified.")
         else:
             try:
-                amount = int(request.POST.get("amount", "0"))
+                amount = parse_positive_int(request.POST.get("amount"), label="Amount")
                 kind = PaymentRecord.Kind.REFUND if action == "refund" else PaymentRecord.Kind.PAYMENT
                 paid = booking.paid_amount
-                if amount <= 0 or (kind == PaymentRecord.Kind.REFUND and amount > paid):
+                if kind == PaymentRecord.Kind.REFUND and amount > paid:
                     raise ValueError
                 payment = PaymentRecord.objects.create(
                     booking=booking, amount=amount, kind=kind,
@@ -168,8 +173,9 @@ def booking_action(request, reference):
         try:
             selected_start = datetime.fromisoformat(request.POST.get("start_at", ""))
             play_date, start_time = selected_start.date(), selected_start.time()
-            field_obj = TurfField.objects.get(pk=request.POST.get("field", booking.field_id), is_active=True)
-            count = int(request.POST.get("slot_count", "1"))
+            field_id = parse_positive_int(request.POST.get("field") or booking.field_id, label="field")
+            field_obj = TurfField.objects.get(pk=field_id, is_active=True)
+            count = parse_bounded_int(request.POST.get("slot_count"), default=1, min_value=1, max_value=16, label="Slot count")
             with transaction.atomic():
                 TurfField.objects.select_for_update().get(pk=field_obj.pk)
                 quote = validate_booking_slot(TurfProfile.current(), play_date, start_time, count, field_obj, exclude_booking=booking)
@@ -180,6 +186,7 @@ def booking_action(request, reference):
                 booking.duration_minutes = quote["duration_minutes"]
                 booking.total_amount, booking.price_snapshot = quote["price"], quote["price_snapshot"]
                 booking.save()
+                _sync_payment_status(booking)
             _audit(request, "booking_rescheduled", booking, f"{booking.reference} rescheduled to {play_date} {start_time}.")
             messages.success(request, "Booking rescheduled.")
         except (ValueError, ValidationError, TurfField.DoesNotExist) as exc:
@@ -210,32 +217,35 @@ def owner_manual_booking(request):
         try:
             selected_start = datetime.fromisoformat(request.POST.get("start_at", ""))
             play_date, start_time = selected_start.date(), selected_start.time()
-            field_obj = fields.get(pk=request.POST.get("field"))
-            count = int(request.POST.get("slot_count", "1"))
+            field_id = parse_positive_int(request.POST.get("field"), label="field")
+            field_obj = fields.get(pk=field_id)
+            count = parse_bounded_int(request.POST.get("slot_count"), default=1, min_value=1, max_value=16, label="Slot count")
+            players = parse_bounded_int(request.POST.get("players"), default=0, min_value=0, max_value=50, label="Player count")
+            payment_method = request.POST.get("payment_method", Booking.PaymentMethod.TURF)
+            if payment_method not in Booking.PaymentMethod.values:
+                raise ValidationError("Choose a valid payment method.")
             name, phone = request.POST.get("name", "").strip()[:100], request.POST.get("phone", "").strip()[:32]
             if not name or len(phone) < 7:
                 raise ValidationError("Enter the player's name and mobile number.")
             with transaction.atomic():
                 TurfField.objects.select_for_update().get(pk=field_obj.pk)
                 quote = validate_booking_slot(profile, play_date, start_time, count, field_obj)
-                payment_received = int(request.POST.get("payment_received", "0") or 0)
-                if payment_received < 0 or payment_received > quote["price"]:
-                    raise ValueError
+                payment_received = parse_bounded_int(request.POST.get("payment_received"), default=0, min_value=0, max_value=quote["price"], label="Payment received")
                 customer, _ = Customer.objects.get_or_create(phone=phone, defaults={"name": name})
                 booking = Booking.objects.create(
                     customer=customer, field=field_obj, play_date=play_date,
                     start_time=quote["start"].time(), end_time=quote["end"].time(),
                     end_day_offset=(quote["end"].date() - play_date).days,
                     duration_minutes=quote["duration_minutes"], team_name=request.POST.get("team_name", "").strip()[:120],
-                    players=int(request.POST.get("players", "0") or 0), total_amount=quote["price"],
+                    players=players, total_amount=quote["price"],
                     advance_amount=payment_received,
                     status=Booking.Status.CONFIRMED, source=Booking.Source.MANUAL, created_by=request.user,
-                    payment_method=request.POST.get("payment_method", Booking.PaymentMethod.TURF),
+                    payment_method=payment_method,
                     notes=request.POST.get("notes", "").strip()[:500], price_snapshot=quote["price_snapshot"],
                 )
                 initial_payment = payment_received
                 if initial_payment:
-                    PaymentRecord.objects.create(booking=booking, amount=initial_payment, kind=PaymentRecord.Kind.ADVANCE, method=request.POST.get("payment_method", "cash"), received_by=request.user)
+                    PaymentRecord.objects.create(booking=booking, amount=initial_payment, kind=PaymentRecord.Kind.ADVANCE, method=payment_method, received_by=request.user)
                     _sync_payment_status(booking)
             _audit(request, "booking_created_manual", booking, f"Manual booking created for {booking.team_name or name}.")
             messages.success(request, f"Booking {booking.reference} added to the schedule.")
