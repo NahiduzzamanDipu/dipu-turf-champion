@@ -12,6 +12,7 @@ from .models import (
     Booking, BookingQRCode, Customer, GalleryPhoto, OperatingHours, SpecialClosure,
     TurfField, TurfProfile, build_slots, validate_booking_slot,
 )
+from .utils import parse_bounded_int, parse_positive_int
 
 
 def home(request):
@@ -55,21 +56,23 @@ def book(request):
             play_date = selected_start.date()
             if play_date < timezone.localdate():
                 raise ValidationError("Choose today or a future date for your game.")
-            selected_field = TurfField.objects.get(pk=request.POST.get("field"), is_active=True)
+            try:
+                field_id = parse_positive_int(request.POST.get("field"), label="field")
+                slot_count = parse_bounded_int(request.POST.get("slot_count"), default=1, min_value=1, max_value=16, label="Slot count")
+                players = parse_bounded_int(request.POST.get("players"), default=0, min_value=0, max_value=50, label="Player count")
+            except ValueError as exc:
+                raise ValidationError(str(exc)) from exc
+            selected_field = TurfField.objects.get(pk=field_id, is_active=True)
             start = selected_start.time()
-            slot_count = int(request.POST.get("slot_count", "1"))
             name = request.POST.get("name", "").strip()[:100]
             phone = request.POST.get("phone", "").strip()[:32]
             team_name = request.POST.get("team_name", "").strip()[:120]
             payment_method = request.POST.get("payment_method", Booking.PaymentMethod.TURF)
             transaction_ref = request.POST.get("transaction_reference", "").strip()[:100]
-            players = int(request.POST.get("players", "0") or 0)
             if not name or len(phone) < 7:
                 raise ValidationError("Add your name and a valid mobile number.")
             if payment_method not in Booking.PaymentMethod.values:
                 raise ValidationError("Choose a payment method.")
-            if players < 0 or players > 50:
-                raise ValidationError("Player count must be between 0 and 50.")
             if transaction_ref and payment_method == Booking.PaymentMethod.TURF:
                 raise ValidationError("Select the transfer method used for this reference.")
             with transaction.atomic():

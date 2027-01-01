@@ -3,7 +3,7 @@ from datetime import date, datetime, time
 from types import SimpleNamespace
 
 from turf.schedule import booking_for_slot, compute_slot_rate, rule_matches_time, select_contiguous_slots
-from turf.utils import safe_spreadsheet_cell
+from turf.utils import parse_bounded_int, parse_positive_int, safe_spreadsheet_cell
 
 
 class ScheduleHelpersTests(unittest.TestCase):
@@ -111,6 +111,17 @@ class ExportUtilsTests(unittest.TestCase):
         self.assertEqual(safe_spreadsheet_cell("Friday Night FC"), "Friday Night FC")
         self.assertEqual(safe_spreadsheet_cell(1200), 1200)
         self.assertEqual(safe_spreadsheet_cell(None), "")
+
+    def test_parse_bounded_int_and_positive_int(self):
+        self.assertEqual(parse_bounded_int("", default=0, min_value=0, max_value=50, label="Player count"), 0)
+        self.assertEqual(parse_bounded_int("10", min_value=0, max_value=50, label="Player count"), 10)
+        self.assertEqual(parse_positive_int(" 42 ", label="field"), 42)
+        for bad in ("abc", "-1", "51", True):
+            with self.assertRaises(ValueError):
+                parse_bounded_int(bad, min_value=0, max_value=50, label="Player count")
+        for bad_id in ("", "0", "-3", "abc"):
+            with self.assertRaises(ValueError):
+                parse_positive_int(bad_id, label="field")
 
 
 if __name__ == "__main__":
